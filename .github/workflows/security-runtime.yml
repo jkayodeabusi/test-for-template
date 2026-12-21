@@ -1,0 +1,305 @@
+# Security workflow 4 of 4: the runtime group (what is deployed). Runs on a schedule
+# (nightly or weekly) against what is already deployed.
+# Drift detection lives in terraform.yml (mode: drift).
+#
+# Pipeline                  Default tool             Other tools
+# Continuous rescanning     Trivy image              Dependency-Track, GHCR/ACR/ECR registry scanning
+# Cloud posture (CSPM)      Prowler                  Defender for Cloud, ScoutSuite, Steampipe, Wiz
+# Admission policy tests    Kyverno CLI test         OPA Gatekeeper (gator), Sigstore policy-controller
+# Runtime detection rules   Falco rule validation    Tetragon, Tracee, Defender for Containers
+# Secret expiry             az keyvault query        AWS Secrets Manager rotation, Vault lease audit
+# Scheduled pentest         Nuclei                   Metasploit, Burp Suite Pro, manual testing
+# Security chaos testing    Chaos Toolkit            Azure Chaos Studio, AWS FIS, LitmusChaos
+# Compliance reporting      OpenSSF Scorecard        Prowler compliance, Defender regulatory compliance, InSpec
+#
+# Caller must grant: contents: read, security-events: write, id-token: write, packages: read, actions: read.
+name: security-runtime
+
+on:
+  workflow_call:
+    inputs:
+      # --- Rescanning
+      images:
+        description: 'JSON list of deployed images, e.g. ["ghcr.io/owner/app:1.4.2"]. Empty = skip'
+        type: string
+        default: ""
+      # --- Cloud login (OIDC) for CSPM and secret expiry
+      cloud:
+        description: "azure, aws, gcp or none"
+        type: string
+        default: none
+      aws-role-arn:
+        type: string
+        default: ""
+      aws-region:
+        type: string
+        default: us-east-1
+      gcp-workload-identity-provider:
+        type: string
+        default: ""
+      gcp-service-account:
+        type: string
+        default: ""
+      gcp-project-id:
+        type: string
+        default: ""
+      # --- CSPM
+      run-cspm:
+        type: boolean
+        default: false
+      cspm-compliance:
+        description: "Prowler compliance framework, e.g. cis_3.0_azure, cis_3.0_aws. Empty = all checks"
+        type: string
+        default: ""
+      # --- Admission control
+      kyverno-tests-dir:
+        description: "Folder with kyverno-test.yaml files. Empty = skip"
+        type: string
+        default: ""
+      # --- Runtime detection rules
+      falco-rules:
+        description: "Falco rules file to validate. Empty = skip"
+        type: string
+        default: ""
+      # --- Secret expiry
+      key-vault-name:
+        description: "Azure Key Vault to check (cloud must be azure). Empty = skip"
+        type: string
+        default: ""
+      expiry-days:
+        type: number
+        default: 30
+      # --- Pentest
+      pentest-target:
+        description: "URL you own to run Nuclei against. Empty = skip"
+        type: string
+        default: ""
+      pentest-severity:
+        type: string
+        default: "medium,high,critical"
+      # --- Chaos
+      chaos-experiment:
+        description: "Chaos Toolkit experiment file. Empty = skip"
+        type: string
+        default: ""
+      # --- Compliance
+      run-scorecard:
+        description: "OpenSSF Scorecard for this repo (run from the default branch)"
+        type: boolean
+        default: false
+    secrets:
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  rescan:
+    name: Continuous rescan (${{ matrix.image }})
+    if: inputs.images != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images != '' && inputs.images || '["none"]') }}
+    steps:
+      - if: startsWith(matrix.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ matrix.image }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: rescan.sarif
+          exit-code: "0"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: rescan.sarif
+          category: rescan-${{ strategy.job-index }}
+
+  cspm:
+    name: Cloud posture (Prowler ${{ inputs.cloud }})
+    if: inputs.run-cspm && inputs.cloud != 'none'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - if: inputs.cloud == 'azure'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+      - if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+          service_account: ${{ inputs.gcp-service-account }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Prowler
+        env:
+          CLOUD: ${{ inputs.cloud }}
+          COMPLIANCE: ${{ inputs.cspm-compliance }}
+          GCP_PROJECT: ${{ inputs.gcp-project-id }}
+        run: |
+          pip install --quiet prowler==5.55.0
+          args=(--output-formats csv json-ocsf html --output-directory prowler-output --ignore-exit-code-3)
+          [ -n "$COMPLIANCE" ] && args+=(--compliance "$COMPLIANCE")
+          case "$CLOUD" in
+            azure) prowler azure --az-cli-auth "${args[@]}" ;;
+            aws)   prowler aws "${args[@]}" ;;
+            gcp)   prowler gcp ${GCP_PROJECT:+--project-ids "$GCP_PROJECT"} "${args[@]}" ;;
+          esac
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prowler-report
+          path: prowler-output
+          if-no-files-found: ignore
+
+  admission-policy-tests:
+    name: Admission policy tests (Kyverno)
+    if: inputs.kyverno-tests-dir != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kyverno/action-install-cli@fcee92fca5c883169ef9927acf543e0b5fc58289 # v0.2.0
+        with:
+          release: v1.20.0
+      - name: kyverno test
+        env:
+          DIR: ${{ inputs.kyverno-tests-dir }}
+        run: kyverno test "$DIR"
+
+  runtime-detection-rules:
+    name: Runtime detection rules (Falco validate)
+    if: inputs.falco-rules != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: falco --validate
+        env:
+          RULES: ${{ inputs.falco-rules }}
+        # falcosecurity/falco 0.45.2, pinned by digest
+        run: docker run --rm -v "$PWD:/rules:ro" falcosecurity/falco@sha256:1562a643953f938e02f47319b5214d93a235f11f646d60e9b8a516fd5a64698e falco --validate "/rules/$RULES"
+
+  secret-expiry:
+    name: Secret expiry (Key Vault)
+    if: inputs.key-vault-name != '' && inputs.cloud == 'azure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Secrets, keys and certificates expiring soon or without expiry
+        env:
+          VAULT: ${{ inputs.key-vault-name }}
+          DAYS: ${{ inputs.expiry-days }}
+        run: |
+          limit=$(date -u -d "+$DAYS days" +%Y-%m-%dT%H:%M:%SZ)
+          fail=0
+          for kind in secret key certificate; do
+            rows=$(az keyvault $kind list --vault-name "$VAULT" \
+              --query "[?attributes.enabled && (attributes.expires==null || attributes.expires<'$limit')].{name:name, expires:attributes.expires}" -o tsv)
+            if [ -n "$rows" ]; then echo "$kind items expiring before $limit or with no expiry:"; echo "$rows"; fail=1; fi
+          done
+          exit $fail
+
+  pentest:
+    name: Scheduled pentest (Nuclei)
+    if: inputs.pentest-target != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: projectdiscovery/nuclei-action@cc153d0541e1adf8a42bbe31c0a4fb2376147538 # v3.1.1
+        with:
+          args: -u ${{ inputs.pentest-target }} -severity ${{ inputs.pentest-severity }} -jsonl -o nuclei.jsonl -silent
+      - name: Fail on findings
+        run: |
+          n=$(wc -l < nuclei.jsonl 2>/dev/null || echo 0)
+          echo "Nuclei findings: $n"
+          [ "$n" -eq 0 ]
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuclei-report
+          path: nuclei.jsonl
+          if-no-files-found: ignore
+
+  chaos:
+    name: Security chaos test (Chaos Toolkit)
+    if: inputs.chaos-experiment != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: chaos run
+        env:
+          EXPERIMENT: ${{ inputs.chaos-experiment }}
+        run: |
+          pip install --quiet chaostoolkit==1.21.4
+          chaos run "$EXPERIMENT" --journal-path chaos-journal.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-journal
+          path: chaos-journal.json
+          if-no-files-found: ignore
+
+  compliance-report:
+    name: Compliance reporting (OpenSSF Scorecard)
+    if: inputs.run-scorecard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          publish_results: false
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard

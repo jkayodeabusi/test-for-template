@@ -1,0 +1,82 @@
+# Reusable data services: database migrations, seeding, cleanup and ETL jobs.
+# The tool is yours (Prisma, Flyway, Alembic, dbt, a script); this workflow
+# only runs your command inside a GitHub Environment so prod needs approval
+# and gets its own DATABASE_URL secret.
+name: data-services
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        description: "migrate, seed, cleanup or etl (used in the job name and logs)"
+        type: string
+        required: true
+      command:
+        description: "Command to run, e.g. 'npx prisma migrate deploy' or 'alembic upgrade head'"
+        type: string
+        required: true
+      environment:
+        description: "GitHub Environment: dev, staging or prod"
+        type: string
+        required: true
+      language:
+        type: string
+        default: node
+      language-version:
+        type: string
+        default: "22"
+      install-command:
+        type: string
+        default: "npm ci"
+      working-directory:
+        type: string
+        default: "."
+      dry-run:
+        description: "Print the command without running it"
+        type: boolean
+        default: false
+    secrets:
+      DATABASE_URL:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: ${{ inputs.task }} on ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.language-version }}
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.language-version }}
+      - name: Install
+        run: ${{ inputs.install-command }}
+      - name: ${{ inputs.task }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          TASK_COMMAND: ${{ inputs.command }}
+        run: |
+          echo "Task: ${{ inputs.task }} | Environment: ${{ inputs.environment }}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run, would run: $TASK_COMMAND"
+          else
+            bash -c "$TASK_COMMAND"
+          fi

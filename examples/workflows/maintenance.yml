@@ -1,0 +1,24 @@
+# Copy to a service repo as .github/workflows/maintenance.yml
+# Daily stale sweep, PR labeling, and Dependabot patch/minor auto-merge.
+# Auto-merge needs "Allow auto-merge" on in repo Settings -> General,
+# and a ruleset that requires checks, so merges wait for CI.
+name: maintenance
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  maintenance:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/maintenance.yml@v1
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    with:
+      dependabot-auto-merge: true

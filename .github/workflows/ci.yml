@@ -1,0 +1,121 @@
+# Reusable CI: lint, unit tests, build, upload the build artifact.
+# Called by service repos on push and pull_request. It never deploys.
+name: ci
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "node or python"
+        type: string
+        default: node
+      language-version:
+        description: "Node or Python version, e.g. 22 or 3.12"
+        type: string
+        default: "22"
+      working-directory:
+        type: string
+        default: "."
+      install-command:
+        type: string
+        default: "npm ci"
+      lint-command:
+        type: string
+        default: "npm run lint"
+      test-command:
+        type: string
+        default: "npm test"
+      build-command:
+        description: "Leave empty to skip the build step"
+        type: string
+        default: "npm run build"
+      artifact-path:
+        description: "Path to upload as the build artifact. Empty = no upload"
+        type: string
+        default: ""
+      artifact-name:
+        type: string
+        default: build
+    outputs:
+      artifact-name:
+        description: "Name of the uploaded artifact"
+        value: ${{ inputs.artifact-name }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.language-version }}
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.language-version }}
+      - name: Install
+        run: ${{ inputs.install-command }}
+      - name: Lint
+        run: ${{ inputs.lint-command }}
+
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.language-version }}
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.language-version }}
+      - name: Install
+        run: ${{ inputs.install-command }}
+      - name: Unit tests
+        run: ${{ inputs.test-command }}
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.language-version }}
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.language-version }}
+      - name: Install
+        run: ${{ inputs.install-command }}
+      - name: Build
+        if: inputs.build-command != ''
+        run: ${{ inputs.build-command }}
+      - name: Upload build artifact
+        if: inputs.artifact-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+          retention-days: 7

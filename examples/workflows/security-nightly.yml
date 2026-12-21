@@ -1,0 +1,61 @@
+# Copy to a service repo as .github/workflows/security-nightly.yml
+# Nightly: rescan code and deployed images for new CVEs, check cloud posture,
+# secrets, admission policies, drift and compliance, and run Nuclei against staging.
+name: security-nightly
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  codebase-rescan:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/security-codebase.yml@v1
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      pull-requests: read
+    with:
+      codeql-languages: javascript-typescript
+      fail-on-findings: false
+
+  runtime:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/security-runtime.yml@v1
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+      id-token: write
+      actions: read
+    with:
+      images: '["ghcr.io/jkayodeabusi/my-service:latest"]'
+      cloud: azure
+      run-cspm: true
+      cspm-compliance: cis_3.0_azure
+      key-vault-name: kv-my-service-prod
+      kyverno-tests-dir: policies/kyverno
+      run-scorecard: true
+      pentest-target: https://staging.example.com
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  drift:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/terraform.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      mode: drift
+      cloud: azure
+      environment: prod
+      var-file: env/prod.tfvars
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

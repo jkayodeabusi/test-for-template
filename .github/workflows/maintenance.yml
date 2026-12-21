@@ -1,0 +1,75 @@
+# Reusable automation and maintenance: stale issue/PR closing, PR labeling,
+# and auto-merge of patch/minor Dependabot PRs. Dependabot itself is
+# configured with .github/dependabot.yml in each repo (see examples/).
+# Caller must grant: contents: write, issues: write, pull-requests: write.
+name: maintenance
+
+on:
+  workflow_call:
+    inputs:
+      run-stale:
+        type: boolean
+        default: true
+      run-labeler:
+        description: "Needs .github/labeler.yml in the caller repo"
+        type: boolean
+        default: true
+      dependabot-auto-merge:
+        description: "Auto-merge Dependabot patch and minor updates once checks pass"
+        type: boolean
+        default: false
+      days-before-stale:
+        type: number
+        default: 30
+      days-before-close:
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    if: inputs.run-stale && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-stale: ${{ inputs.days-before-stale }}
+          days-before-close: ${{ inputs.days-before-close }}
+          stale-issue-label: stale
+          stale-pr-label: stale
+          exempt-issue-labels: pinned,security
+          exempt-pr-labels: pinned,security
+          stale-issue-message: "No activity for ${{ inputs.days-before-stale }} days. This will close in ${{ inputs.days-before-close }} days unless updated."
+          stale-pr-message: "No activity for ${{ inputs.days-before-stale }} days. This will close in ${{ inputs.days-before-close }} days unless updated."
+
+  labeler:
+    if: inputs.run-labeler && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          sync-labels: true
+
+  dependabot-auto-merge:
+    if: inputs.dependabot-auto-merge && github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Enable auto-merge for patch and minor
+        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"

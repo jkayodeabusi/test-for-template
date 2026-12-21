@@ -1,0 +1,97 @@
+# Reusable observability: coverage upload to Codecov and build/deploy
+# notifications to Slack, Microsoft Teams and email.
+# Call it as the last job of a pipeline with `if: always()` and pass the status.
+# Status badges need no workflow: see README.
+name: observability
+
+on:
+  workflow_call:
+    inputs:
+      status:
+        description: "success, failure or cancelled (pass needs.<job>.result)"
+        type: string
+        required: true
+      title:
+        description: "Short message, e.g. 'CI on main' or 'Deploy to prod'"
+        type: string
+        default: "Pipeline"
+      coverage-artifact:
+        description: "Artifact holding coverage reports. Empty = no Codecov upload"
+        type: string
+        default: ""
+      email-to:
+        description: "Comma separated recipients. Empty = no email"
+        type: string
+        default: ""
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+      SLACK_WEBHOOK_URL:
+        required: false
+      TEAMS_WEBHOOK_URL:
+        required: false
+      SMTP_SERVER:
+        required: false
+      SMTP_USERNAME:
+        required: false
+      SMTP_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    if: inputs.coverage-artifact != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.coverage-artifact }}
+          path: coverage
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          directory: coverage
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  notify:
+    runs-on: ubuntu-latest
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+      SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+      MESSAGE: "${{ inputs.title }}: ${{ inputs.status }} in ${{ github.repository }} (${{ github.ref_name }}) ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    steps:
+      - name: Slack
+        if: env.SLACK_WEBHOOK_URL != ''
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            text: ${{ toJSON(env.MESSAGE) }}
+
+      - name: Microsoft Teams (Workflows webhook)
+        if: env.TEAMS_WEBHOOK_URL != ''
+        run: |
+          body=$(jq -n --arg t "$MESSAGE" '{type:"message",attachments:[{contentType:"application/vnd.microsoft.card.adaptive",content:{type:"AdaptiveCard",version:"1.4",body:[{type:"TextBlock",text:$t,wrap:true}]}}]}')
+          curl -fsS -H 'Content-Type: application/json' -d "$body" "$TEAMS_WEBHOOK_URL"
+
+      - name: Email
+        if: env.SMTP_SERVER != '' && inputs.email-to != ''
+        uses: dawidd6/action-send-mail@2cea9617b09d79a095af21254fbcb7ae95903dde # v3.12.0
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: 465
+          secure: true
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[${{ github.repository }}] ${{ inputs.title }}: ${{ inputs.status }}"
+          to: ${{ inputs.email-to }}
+          from: GitHub Actions
+          body: ${{ env.MESSAGE }}

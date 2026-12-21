@@ -1,0 +1,248 @@
+# Security workflow 2 of 4: the artifact group (the built image or package). Runs after the build or release,
+# before deploy. Scans, documents, signs and gates what will ship.
+#
+# Pipeline                 Default tool              Other tools
+# Container image scan     Trivy image               Grype, Docker Scout, Snyk Container, Clair
+# Dockerfile hardening     Hadolint (+ Dockle)       Trivy misconfig, Docker Bench
+# Artifact/binary scan     Trivy rootfs              Grype, ClamAV, YARA
+# SBOM                     Syft (anchore/sbom)       CycloneDX, Trivy SBOM, Microsoft sbom-tool, BuildKit SBOM
+# Signing and provenance   cosign + GitHub attest    SLSA GitHub generator, Notation
+# Signature verification   gh attestation + cosign   Notation verify
+# Vulnerability gate       Trivy exit code           Snyk policy, Dependency-Track policy
+#
+# Caller must grant: contents: read, packages: write, security-events: write,
+# id-token: write, attestations: write (signing needs the last three).
+name: security-artifact
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "Image name without tag, e.g. ghcr.io/owner/app. Empty = skip image jobs"
+        type: string
+        default: ""
+      image-digest:
+        description: "sha256:... digest of the built image (from build-push-action). Needed for SBOM, signing, verification"
+        type: string
+        default: ""
+      dockerfile:
+        description: "Dockerfile to lint. Empty = skip Hadolint"
+        type: string
+        default: Dockerfile
+      artifact-name:
+        description: "Build artifact (from ci.yml) to scan as a filesystem. Empty = skip"
+        type: string
+        default: ""
+      sign:
+        description: "Sign the image with cosign (keyless) and create a GitHub provenance attestation"
+        type: boolean
+        default: false
+      verify:
+        description: "Verify the image signature and attestation"
+        type: boolean
+        default: false
+      scan-severity:
+        type: string
+        default: "CRITICAL,HIGH"
+      gate-severity:
+        description: "Severity that blocks the release"
+        type: string
+        default: "CRITICAL"
+
+permissions:
+  contents: read
+
+jobs:
+  image-scan:
+    name: Container image scan (Trivy)
+    if: inputs.image != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - if: startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ inputs.image-digest != '' && format('{0}@{1}', inputs.image, inputs.image-digest) || inputs.image }}
+          severity: ${{ inputs.scan-severity }}
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: "0"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+  dockerfile-hardening:
+    name: Dockerfile hardening (Hadolint + Dockle)
+    if: inputs.dockerfile != '' || inputs.image != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Hadolint
+        if: inputs.dockerfile != '' && hashFiles(inputs.dockerfile) != ''
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+          failure-threshold: error
+      - if: inputs.image != '' && startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Dockle (built image best practices)
+        if: inputs.image != ''
+        uses: goodwithtech/dockle-action@e30e6af832aad6ea7dca2a248d31a85eab6dbd68 # v0.4.15
+        with:
+          image: ${{ inputs.image-digest != '' && format('{0}@{1}', inputs.image, inputs.image-digest) || inputs.image }}
+          exit-code: "1"
+          exit-level: fatal
+
+  artifact-scan:
+    name: Artifact/binary scan (Trivy rootfs)
+    if: inputs.artifact-name != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: artifact
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: rootfs
+          scan-ref: artifact
+          scanners: vuln,secret
+          severity: ${{ inputs.gate-severity }}
+          format: table
+          exit-code: "1"
+
+  sbom:
+    name: SBOM (Syft)
+    if: inputs.image != '' && inputs.image-digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - if: startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ inputs.image }}@${{ inputs.image-digest }}
+          format: spdx-json
+          artifact-name: sbom.spdx.json
+          output-file: sbom.spdx.json
+
+  sign-and-attest:
+    name: Signing and provenance (cosign + attest)
+    if: inputs.sign && inputs.image != '' && inputs.image-digest != ''
+    needs: sbom
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - if: startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: cosign sign (keyless, OIDC)
+        env:
+          REF: ${{ inputs.image }}@${{ inputs.image-digest }}
+        run: cosign sign --yes "$REF"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom.spdx.json
+      - name: Attach SBOM as a signed attestation
+        env:
+          REF: ${{ inputs.image }}@${{ inputs.image-digest }}
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+      - name: GitHub build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ inputs.image-digest }}
+          push-to-registry: true
+
+  verify-signature:
+    name: Signature verification
+    # Runs after signing when sign=true, or on its own when sign=false (always() lets it
+    # run when sign-and-attest was skipped; it still does not run if signing failed).
+    if: always() && inputs.verify && inputs.image != '' && inputs.image-digest != '' && needs.sign-and-attest.result != 'failure' && needs.sign-and-attest.result != 'cancelled'
+    needs: sign-and-attest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - if: startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: cosign verify (signed by a workflow in this owner's repos)
+        env:
+          REF: ${{ inputs.image }}@${{ inputs.image-digest }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cosign verify "$REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${OWNER}/" > /dev/null
+          echo "cosign signature OK"
+      - name: gh attestation verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.image }}@${{ inputs.image-digest }}
+          OWNER: ${{ github.repository_owner }}
+        run: gh attestation verify "oci://$REF" --owner "$OWNER"
+
+  vulnerability-gate:
+    name: Vulnerability gate (release blocker)
+    if: inputs.image != ''
+    needs: image-scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - if: startsWith(inputs.image, 'ghcr.io/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Fail on ${{ inputs.gate-severity }} fixable vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ inputs.image-digest != '' && format('{0}@{1}', inputs.image, inputs.image-digest) || inputs.image }}
+          severity: ${{ inputs.gate-severity }}
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"

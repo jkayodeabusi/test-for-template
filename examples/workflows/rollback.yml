@@ -1,0 +1,28 @@
+# Copy to a service repo as .github/workflows/rollback.yml
+# Manual rollback: redeploy an older tag or SHA to one environment.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+      ref:
+        description: "Tag or commit SHA to roll back to, e.g. v1.4.2"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/deploy.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      ref: ${{ inputs.ref }}
+      deploy-command: ./scripts/deploy.sh
+    secrets:
+      APP_SECRET: ${{ secrets.APP_SECRET }}

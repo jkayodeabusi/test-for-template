@@ -1,0 +1,389 @@
+# Security workflow 1 of 4: the codebase group. Runs on every push and pull request.
+# Static checks on source, dependencies, IaC and design files. Nothing is deployed.
+#
+# Pipeline              Default tool        Other tools
+# Secret detection      TruffleHog          Gitleaks, GitHub secret scanning, detect-secrets
+# SAST                  CodeQL              Semgrep (job below), SonarQube, Checkmarx, Bandit, gosec
+# Workflow security     zizmor              actionlint (workflow-lint.yml), Legitify, OpenSSF Scorecard
+# Commit integrity      GitHub API check    gitsign, git verify-commit, ruleset "require signed commits"
+# SCA                   Trivy               Snyk (job below), npm audit (job below), Grype, OSV-Scanner
+# Dependency review     dependency-review   Snyk PR checks, Socket
+# License compliance    Trivy license       FOSSA, ScanCode, licensee
+# IaC scanning          Checkov             Trivy misconfig, KICS, tfsec, PSRule for Azure
+# Policy as code        Conftest (OPA)      Sentinel, Kyverno CLI, Checkov custom policies
+# Kubernetes manifests  Kubescape           kube-score, Kubesec, Polaris
+# Threat model check    file + path check   OWASP Threat Dragon, pytm, Microsoft Threat Modeling Tool
+#
+# Caller must grant: contents: read, security-events: write, actions: read, pull-requests: read.
+name: security-codebase
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        type: string
+        default: "."
+      severity:
+        description: "Severity that fails SCA, e.g. CRITICAL,HIGH"
+        type: string
+        default: "CRITICAL,HIGH"
+      fail-on-findings:
+        type: boolean
+        default: true
+      # --- Secret detection
+      run-secret-detection:
+        type: boolean
+        default: true
+      # --- SAST
+      codeql-languages:
+        description: "CodeQL languages, comma separated (javascript-typescript, python, csharp, ...). Empty = skip"
+        type: string
+        default: ""
+      run-semgrep:
+        description: "Second SAST engine (Semgrep OSS rules)"
+        type: boolean
+        default: false
+      # --- Workflow security
+      run-workflow-security:
+        type: boolean
+        default: false
+      # --- Commit integrity
+      require-signed-commits:
+        description: "On pull requests, fail if any commit is not verified (signed)"
+        type: boolean
+        default: false
+      # --- SCA
+      run-sca:
+        type: boolean
+        default: true
+      run-npm-audit:
+        type: boolean
+        default: false
+      # --- Dependency review
+      run-dependency-review:
+        description: "Pull requests only. Needs the dependency graph enabled"
+        type: boolean
+        default: false
+      # --- License compliance
+      run-license-check:
+        type: boolean
+        default: false
+      # --- IaC
+      run-iac-scan:
+        type: boolean
+        default: true
+      iac-directory:
+        type: string
+        default: "."
+      # --- Policy as code
+      policy-dir:
+        description: "Folder with Rego policies. Empty = skip"
+        type: string
+        default: ""
+      policy-files:
+        description: "Files Conftest tests, space separated (e.g. infra/*.tf k8s/*.yaml)"
+        type: string
+        default: ""
+      # --- Kubernetes manifests
+      k8s-manifests-path:
+        description: "Folder or glob of Kubernetes YAML. Empty = skip"
+        type: string
+        default: ""
+      # --- Threat model
+      threat-model-path:
+        description: "Threat model file, e.g. docs/threat-model.json. Empty = skip"
+        type: string
+        default: ""
+      architecture-paths:
+        description: "Regex of paths whose change needs a threat model update, e.g. ^(infra|src/api)/"
+        type: string
+        default: ""
+    secrets:
+      SNYK_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  secret-detection:
+    name: Secret detection (TruffleHog)
+    if: inputs.run-secret-detection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821 # v3.100.2
+        with:
+          extra_args: --results=verified,unknown
+
+  sast-codeql:
+    name: SAST (CodeQL)
+    if: inputs.codeql-languages != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ inputs.codeql-languages }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+  sast-semgrep:
+    name: SAST (Semgrep)
+    if: inputs.run-semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Semgrep scan
+        env:
+          SEMGREP_SEND_METRICS: "off"
+        run: |
+          pip install --quiet semgrep==1.190.0
+          semgrep scan --config p/default --sarif --output semgrep.sarif ${{ inputs.fail-on-findings && '--error' || '' }} .
+      - if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  workflow-security:
+    name: Workflow security (zizmor)
+    if: inputs.run-workflow-security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          min-severity: medium
+
+  commit-integrity:
+    name: Commit integrity (signed commits)
+    if: inputs.require-signed-commits && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Every commit in the PR is verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          unsigned=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate \
+            --jq '.[] | select(.commit.verification.verified != true) | "\(.sha[0:7]) \(.commit.verification.reason)"')
+          if [ -n "$unsigned" ]; then
+            echo "Unverified commits:"; echo "$unsigned"; exit 1
+          fi
+          echo "All commits verified."
+
+  sca:
+    name: SCA (Trivy)
+    if: inputs.run-sca
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Trivy dependency scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: vuln
+          severity: ${{ inputs.severity }}
+          format: sarif
+          output: trivy-sca.sarif
+          exit-code: "0"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy-sca.sarif
+          category: trivy-sca
+      - name: SCA gate
+        if: inputs.fail-on-findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: vuln
+          severity: ${{ inputs.severity }}
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true
+
+  sca-npm-audit:
+    name: SCA (npm audit)
+    if: inputs.run-npm-audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm audit --omit=dev --audit-level=high
+
+  sca-snyk:
+    name: SCA (Snyk, optional)
+    runs-on: ubuntu-latest
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SNYK_TOKEN != ''
+        with:
+          persist-credentials: false
+      - if: env.SNYK_TOKEN != ''
+        uses: snyk/actions/node@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+        with:
+          args: --severity-threshold=high
+      - if: env.SNYK_TOKEN == ''
+        run: echo "SNYK_TOKEN not set; Snyk skipped."
+
+  dependency-review:
+    name: Dependency review (PR)
+    if: inputs.run-dependency-review && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: never
+
+  license-compliance:
+    name: License compliance (Trivy)
+    if: inputs.run-license-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Forbidden licenses fail, restricted are reported
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: license
+          severity: CRITICAL
+          format: table
+          exit-code: ${{ inputs.fail-on-findings && '1' || '0' }}
+
+  iac-scan:
+    name: IaC scanning (Checkov)
+    if: inputs.run-iac-scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@172e92467db810283fc976574dcdd08a704bc432 # v12.3151.0
+        with:
+          directory: ${{ inputs.iac-directory }}
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+          soft_fail: ${{ !inputs.fail-on-findings }}
+      - if: always() && hashFiles('checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+  policy-as-code:
+    name: Policy as code (Conftest)
+    if: inputs.policy-dir != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: conftest test
+        uses: docker://openpolicyagent/conftest@sha256:0e77cdf7c1fcde035f3c579e4aaa6664ee2a8be5777eaa9af9f520cdd02280c0 # v0.71.1
+        with:
+          args: test --policy ${{ inputs.policy-dir }} ${{ inputs.policy-files }}
+
+  k8s-manifests:
+    name: Kubernetes manifests (Kubescape)
+    if: inputs.k8s-manifests-path != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kubescape/github-action@c9749b84d138c0cbbb702b258774954f5463b82e # v3.0.21
+        with:
+          files: ${{ inputs.k8s-manifests-path }}
+          frameworks: nsa,mitre
+          format: sarif
+          outputFile: kubescape
+          severityThreshold: ${{ inputs.fail-on-findings && 'high' || 'critical' }}
+      - if: always() && hashFiles('kubescape.sarif') != ''
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: kubescape.sarif
+          category: kubescape
+
+  threat-model:
+    name: Threat model check
+    if: inputs.threat-model-path != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Threat model exists and is updated with architecture changes
+        env:
+          TM: ${{ inputs.threat-model-path }}
+          ARCH: ${{ inputs.architecture-paths }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ ! -s "$TM" ]; then echo "Threat model $TM is missing or empty."; exit 1; fi
+          echo "Found $TM."
+          if [ -n "$ARCH" ] && [ -n "$BASE" ]; then
+            changed=$(git diff --name-only "$BASE" HEAD)
+            if echo "$changed" | grep -qE "$ARCH" && ! echo "$changed" | grep -qxF "$TM"; then
+              echo "Architecture paths changed but $TM was not updated:"
+              echo "$changed" | grep -E "$ARCH"
+              exit 1
+            fi
+          fi

@@ -1,0 +1,37 @@
+# Copy to a service repo as .github/workflows/data.yml
+# Manual database jobs. Choose the task and environment from the Actions tab.
+# Store DATABASE_URL as an Environment secret in each of dev, staging, prod.
+name: data
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        type: choice
+        options: [migrate, seed, cleanup, etl]
+        required: true
+      environment:
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+      dry-run:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/data-services.yml@v1
+    with:
+      task: ${{ inputs.task }}
+      environment: ${{ inputs.environment }}
+      dry-run: ${{ inputs.dry-run }}
+      command: >-
+        ${{ inputs.task == 'migrate' && 'npx prisma migrate deploy'
+        || inputs.task == 'seed' && 'npm run db:seed'
+        || inputs.task == 'cleanup' && 'npm run db:cleanup'
+        || 'npm run etl' }}
+    secrets:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}

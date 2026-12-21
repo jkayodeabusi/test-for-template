@@ -1,0 +1,106 @@
+# Copy to a service repo as .github/workflows/pipeline.yml
+# Push/PR: CI + security-codebase + workflow lint in parallel.
+# Push to main: deploy dev -> staging -> security-dynamic on staging -> prod.
+# Each Environment can require approval (Settings -> Environments).
+name: pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/ci.yml@v1
+    with:
+      language: node
+      language-version: "22"
+      artifact-path: dist
+
+  security-codebase:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/security-codebase.yml@v1
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      pull-requests: read
+    with:
+      codeql-languages: javascript-typescript
+      run-npm-audit: true
+      run-dependency-review: true
+      run-license-check: true
+      run-workflow-security: true
+      iac-directory: infra
+      threat-model-path: docs/threat-model.json
+      architecture-paths: ^(infra|src/api)/
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  workflow-lint:
+    uses: jkayodeabusi/platform-workflows/.github/workflows/workflow-lint.yml@v1
+
+  deploy-dev:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [ci, security-codebase, workflow-lint]
+    uses: jkayodeabusi/platform-workflows/.github/workflows/deploy.yml@v1
+    with:
+      environment: dev
+      artifact-name: build
+      deploy-command: ./scripts/deploy.sh
+    secrets:
+      APP_SECRET: ${{ secrets.APP_SECRET }}
+
+  deploy-staging:
+    needs: deploy-dev
+    uses: jkayodeabusi/platform-workflows/.github/workflows/deploy.yml@v1
+    with:
+      environment: staging
+      artifact-name: build
+      deploy-command: ./scripts/deploy.sh
+      smoke-test-url: https://staging.example.com/health
+    secrets:
+      APP_SECRET: ${{ secrets.APP_SECRET }}
+
+  security-dynamic:
+    needs: deploy-staging
+    uses: jkayodeabusi/platform-workflows/.github/workflows/security-dynamic.yml@v1
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      target-url: https://staging.example.com
+      dast-mode: baseline
+      openapi-url: https://staging.example.com/openapi.json
+      protected-paths: /api/admin /api/users/1
+      regression-command: npm run test:security
+    secrets:
+      TEST_USER_TOKEN: ${{ secrets.TEST_USER_TOKEN }}
+
+  deploy-prod:
+    needs: security-dynamic
+    uses: jkayodeabusi/platform-workflows/.github/workflows/deploy.yml@v1
+    with:
+      environment: prod
+      artifact-name: build
+      deploy-command: ./scripts/deploy.sh
+    secrets:
+      APP_SECRET: ${{ secrets.APP_SECRET }}
+
+  notify:
+    if: always()
+    needs: [ci, security-codebase, workflow-lint, security-dynamic, deploy-prod]
+    uses: jkayodeabusi/platform-workflows/.github/workflows/observability.yml@v1
+    with:
+      title: pipeline
+      status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}

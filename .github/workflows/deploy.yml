@@ -1,0 +1,82 @@
+# Reusable environment management: deploy to dev, staging or prod, and roll back.
+# Each deploy runs inside a GitHub Environment. Approval gates (required
+# reviewers, wait timer, allowed branches) and per-environment secrets/variables
+# are set in Settings -> Environments of the caller repo, not here.
+# Rollback = run the same workflow with `ref` set to a previous tag or SHA.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "dev, staging or prod"
+        type: string
+        required: true
+      ref:
+        description: "Git ref to deploy. Empty = the commit that triggered the run. Set to an older tag/SHA to roll back"
+        type: string
+        default: ""
+      deploy-command:
+        description: "Your deploy command. It can read DEPLOY_ENV, DEPLOY_REF, the environment's vars and APP_SECRET"
+        type: string
+        required: true
+      smoke-test-url:
+        description: "URL that must return 2xx after deploy. Empty = skip"
+        type: string
+        default: ""
+      artifact-name:
+        description: "Build artifact from CI to download before deploy. Empty = none"
+        type: string
+        default: ""
+    secrets:
+      APP_SECRET:
+        description: "Generic deploy secret, stored per environment"
+        required: false
+    outputs:
+      deployed-ref:
+        value: ${{ jobs.deploy.outputs.deployed-ref }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.smoke-test-url }}
+    outputs:
+      deployed-ref: ${{ steps.ref.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - id: ref
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - if: inputs.artifact-name != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: dist
+      - name: Deploy
+        env:
+          DEPLOY_ENV: ${{ inputs.environment }}
+          DEPLOY_REF: ${{ steps.ref.outputs.sha }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          DEPLOY_COMMAND: ${{ inputs.deploy-command }}
+        run: |
+          echo "Deploying $DEPLOY_REF to $DEPLOY_ENV"
+          bash -c "$DEPLOY_COMMAND"
+      - name: Smoke test
+        if: inputs.smoke-test-url != ''
+        env:
+          URL: ${{ inputs.smoke-test-url }}
+        run: curl -fsS --retry 5 --retry-delay 10 --retry-all-errors "$URL" -o /dev/null
+      - name: Summary
+        run: echo "Deployed \`${{ steps.ref.outputs.sha }}\` to **${{ inputs.environment }}**" >> "$GITHUB_STEP_SUMMARY"

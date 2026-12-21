@@ -1,0 +1,14 @@
+# Copy to a service repo as .github/labeler.yml (used by maintenance.yml).
+# Labels a PR by the files it changes.
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/**"]
+infra:
+  - changed-files:
+      - any-glob-to-any-file: ["infra/**", "**/*.tf"]
+docs:
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "**/*.md"]
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: ["package.json", "package-lock.json", "requirements*.txt", "pyproject.toml"]

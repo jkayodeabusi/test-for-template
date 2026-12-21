@@ -1,0 +1,340 @@
+# Security workflow 3 of 4: the dynamic group (the running app). Runs after deploy to staging,
+# against target-url. Never point it at production or at a site you do not own.
+#
+# Pipeline                   Default tool             Other tools
+# DAST                       OWASP ZAP                Burp Suite Enterprise, Nuclei, Nikto, StackHawk
+# API security testing       ZAP API scan             Schemathesis, RESTler, 42Crunch
+# Fuzz testing               ClusterFuzzLite          OSS-Fuzz, AFL++, libFuzzer, Jazzer
+# TLS / transport            testssl.sh               sslyze, Nmap ssl scripts, SSL Labs API
+# AuthN / AuthZ              curl checks + your tests ZAP auth scripts, Burp Autorize, Playwright
+# IAST                       your tests + IAST agent  Contrast, Seeker (Black Duck), Checkmarx IAST
+# Security regression        your tagged tests        Playwright, pytest, Gauntlt
+# AI: prompt injection       promptfoo redteam        garak, PyRIT, Giskard
+# AI: model file scan        ModelScan                Fickling, Protect AI Guardian
+# AI: LLM output / data leak promptfoo eval           Giskard, DeepEval, Azure AI evaluations
+#
+# Caller must grant: contents: read (security-events: write for fuzzing SARIF).
+name: security-dynamic
+
+on:
+  workflow_call:
+    inputs:
+      target-url:
+        description: "Base URL of the staging app, e.g. https://staging.example.com"
+        type: string
+        default: ""
+      fail-on-findings:
+        type: boolean
+        default: true
+      # --- DAST
+      dast-mode:
+        description: "baseline (passive, ~minutes), full (active attacks), or none"
+        type: string
+        default: baseline
+      # --- API
+      openapi-url:
+        description: "OpenAPI/Swagger URL or path for the ZAP API scan. Empty = skip"
+        type: string
+        default: ""
+      # --- Fuzzing
+      fuzz-language:
+        description: "ClusterFuzzLite language (c++, c, go, python, rust, jvm, swift). Empty = skip. Needs .clusterfuzzlite/ in the repo"
+        type: string
+        default: ""
+      fuzz-seconds:
+        type: number
+        default: 300
+      # --- TLS
+      run-tls-check:
+        type: boolean
+        default: true
+      # --- AuthN / AuthZ
+      protected-paths:
+        description: "Space separated paths that must return 401/403 without credentials, e.g. /api/admin /api/users/1"
+        type: string
+        default: ""
+      authz-test-command:
+        description: "Your own authz tests (e.g. npx playwright test --grep @authz). Empty = skip"
+        type: string
+        default: ""
+      # --- IAST
+      iast-command:
+        description: "Integration tests run with an IAST agent attached. Empty = skip"
+        type: string
+        default: ""
+      # --- Security regression
+      regression-command:
+        description: "Tests tagged as security regressions (e.g. npm run test:security). Empty = skip"
+        type: string
+        default: ""
+      node-version:
+        type: string
+        default: "22"
+      install-command:
+        type: string
+        default: "npm ci"
+      # --- AI
+      redteam-config:
+        description: "promptfoo red-team config (promptfooconfig.yaml with redteam:). Empty = skip"
+        type: string
+        default: ""
+      llm-eval-config:
+        description: "promptfoo eval config with output/data-leak assertions. Empty = skip"
+        type: string
+        default: ""
+      model-path:
+        description: "Folder or file of model weights to scan (.pkl, .pt, .h5, ...). Empty = skip"
+        type: string
+        default: ""
+    secrets:
+      TEST_USER_TOKEN:
+        description: "Token for a low-privilege test user, used by authz tests"
+        required: false
+      IAST_AGENT_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+      AZURE_OPENAI_API_KEY:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  dast:
+    name: DAST (ZAP ${{ inputs.dast-mode }})
+    if: inputs.target-url != '' && inputs.dast-mode != 'none'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ZAP baseline (passive)
+        if: inputs.dast-mode == 'baseline'
+        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
+        with:
+          target: ${{ inputs.target-url }}
+          allow_issue_writing: false
+          fail_action: ${{ inputs.fail-on-findings }}
+          artifact_name: zap-baseline
+      - name: ZAP full scan (active)
+        if: inputs.dast-mode == 'full'
+        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+        with:
+          target: ${{ inputs.target-url }}
+          allow_issue_writing: false
+          fail_action: ${{ inputs.fail-on-findings }}
+          artifact_name: zap-full
+
+  api-security:
+    name: API security testing (ZAP API scan)
+    if: inputs.openapi-url != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zaproxy/action-api-scan@5158fe4d9d8fcc75ea204db81317cce7f9e5453d # v0.10.0
+        with:
+          target: ${{ inputs.openapi-url }}
+          format: openapi
+          allow_issue_writing: false
+          fail_action: ${{ inputs.fail-on-findings }}
+          artifact_name: zap-api
+
+  fuzzing:
+    name: Fuzz testing (ClusterFuzzLite)
+    if: inputs.fuzz-language != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: ${{ inputs.fuzz-language }}
+          github-token: ${{ github.token }}
+          sanitizer: address
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: ${{ inputs.fuzz-language }}
+          github-token: ${{ github.token }}
+          fuzz-seconds: ${{ inputs.fuzz-seconds }}
+          mode: code-change
+          sanitizer: address
+          output-sarif: true
+
+  tls:
+    name: TLS / transport (testssl.sh)
+    if: inputs.target-url != '' && inputs.run-tls-check && startsWith(inputs.target-url, 'https://')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: testssl/testssl.sh
+          ref: 4f17be931a9d60f3f987975aea8221f1a8eaf7aa # v3.2.5
+          path: testssl
+          persist-credentials: false
+      - name: testssl.sh
+        env:
+          TARGET: ${{ inputs.target-url }}
+          FAIL: ${{ inputs.fail-on-findings }}
+        run: |
+          ./testssl/testssl.sh --quiet --color 0 --warnings off --severity MEDIUM --jsonfile tls.json "$TARGET" || true
+          high=$(jq '[.[] | select(.severity=="HIGH" or .severity=="CRITICAL")] | length' tls.json)
+          jq -r '.[] | select(.severity=="HIGH" or .severity=="CRITICAL") | "\(.severity) \(.id): \(.finding)"' tls.json
+          echo "HIGH/CRITICAL TLS findings: $high"
+          if [ "$FAIL" = "true" ] && [ "$high" -gt 0 ]; then exit 1; fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testssl-report
+          path: tls.json
+          if-no-files-found: ignore
+
+  authn-authz:
+    name: AuthN / AuthZ checks
+    if: inputs.target-url != '' && (inputs.protected-paths != '' || inputs.authz-test-command != '')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Protected paths reject anonymous requests
+        if: inputs.protected-paths != ''
+        env:
+          TARGET: ${{ inputs.target-url }}
+          PATHS: ${{ inputs.protected-paths }}
+        run: |
+          fail=0
+          for p in $PATHS; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "${TARGET%/}$p")
+            if [ "$code" = "401" ] || [ "$code" = "403" ]; then echo "OK   $code $p"
+            else echo "FAIL $code $p (expected 401/403)"; fail=1; fi
+          done
+          exit $fail
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.authz-test-command != ''
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.authz-test-command != ''
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Your authz tests
+        if: inputs.authz-test-command != ''
+        env:
+          TARGET_URL: ${{ inputs.target-url }}
+          TEST_USER_TOKEN: ${{ secrets.TEST_USER_TOKEN }}
+          INSTALL: ${{ inputs.install-command }}
+          CMD: ${{ inputs.authz-test-command }}
+        run: bash -c "$INSTALL" && bash -c "$CMD"
+
+  iast:
+    name: IAST (tests with agent)
+    if: inputs.iast-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Integration tests with IAST agent
+        env:
+          TARGET_URL: ${{ inputs.target-url }}
+          IAST_AGENT_KEY: ${{ secrets.IAST_AGENT_KEY }}
+          INSTALL: ${{ inputs.install-command }}
+          CMD: ${{ inputs.iast-command }}
+        run: bash -c "$INSTALL" && bash -c "$CMD"
+
+  security-regression:
+    name: Security regression tests
+    if: inputs.regression-command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Security regression suite
+        env:
+          TARGET_URL: ${{ inputs.target-url }}
+          TEST_USER_TOKEN: ${{ secrets.TEST_USER_TOKEN }}
+          INSTALL: ${{ inputs.install-command }}
+          CMD: ${{ inputs.regression-command }}
+        run: bash -c "$INSTALL" && bash -c "$CMD"
+
+  ai-prompt-injection:
+    name: "AI: prompt injection / jailbreak (promptfoo redteam)"
+    if: inputs.redteam-config != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: promptfoo redteam run
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TARGET_URL: ${{ inputs.target-url }}
+          CONFIG: ${{ inputs.redteam-config }}
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
+        run: npx --yes promptfoo@0.128.0 redteam run --config "$CONFIG" --no-progress-bar --output redteam-results.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: redteam-results
+          path: redteam-results.json
+          if-no-files-found: ignore
+
+  ai-model-scan:
+    name: "AI: model file scan (ModelScan)"
+    if: inputs.model-path != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: modelscan
+        env:
+          MODEL_PATH: ${{ inputs.model-path }}
+        run: |
+          pip install --quiet modelscan==0.8.8
+          modelscan -p "$MODEL_PATH"
+
+  ai-llm-output-eval:
+    name: "AI: LLM output / data-leak eval (promptfoo)"
+    if: inputs.llm-eval-config != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: promptfoo eval (fails on any failed assertion)
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TARGET_URL: ${{ inputs.target-url }}
+          CONFIG: ${{ inputs.llm-eval-config }}
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
+        run: npx --yes promptfoo@0.128.0 eval --config "$CONFIG" --no-progress-bar --no-share --output llm-eval-results.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: llm-eval-results
+          path: llm-eval-results.json
+          if-no-files-found: ignore

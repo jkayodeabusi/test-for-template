@@ -1,0 +1,13 @@
+# Runs in this central repo itself: lint every workflow and check SHA pinning.
+name: self-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: ./.github/workflows/workflow-lint.yml
